@@ -6,8 +6,8 @@
   const GLYPH = { 1: "\u265F", 2: "\u265E", 3: "\u265D", 4: "\u265C", 5: "\u265B", 6: "\u265A" };
   const LEVELS = {
     easy: { maxDepth: 2, budgetMs: 200 },
-    medium: { maxDepth: 4, budgetMs: 800 },
-    hard: { maxDepth: 8, budgetMs: 2200 },
+    medium: { maxDepth: 12, budgetMs: 700 },
+    hard: { maxDepth: 24, budgetMs: 2200 },
   };
 
   const boardEl = document.getElementById("board");

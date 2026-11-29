@@ -4,7 +4,7 @@
   "private": true,
   "description": "A browser chess game against a small alpha-beta engine",
   "scripts": {
-    "test": "node test/perft.js",
+    "test": "node test/perft.js && node test/search.js",
     "start": "python3 -m http.server 8000"
   }
 }

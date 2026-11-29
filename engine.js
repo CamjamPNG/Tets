@@ -1,7 +1,7 @@
 /*
- * A small chess engine: 0x88 board, negamax with alpha-beta, quiescence
- * search, MVV-LVA move ordering, iterative deepening and a tapered
- * piece-square-table evaluation.
+ * A small chess engine: 0x88 board, negamax with alpha-beta, a transposition
+ * table, null-move pruning, late move reductions, quiescence search and a
+ * piece-square-table evaluation with pawn structure and king safety.
  */
 (function (root, factory) {
   if (typeof module === "object" && module.exports) module.exports = factory();
@@ -17,9 +17,11 @@
   const KING_OFF = [-17, -16, -15, -1, 1, 15, 16, 17];
 
   const MATE = 100000;
+  const MATE_BOUND = MATE - 1000;
   const INF = 1000000;
 
   const VALUE = [0, 100, 320, 330, 500, 900, 0];
+  const MAX_PLY = 64;
 
   // Tables are written from White's view with rank 8 first.
   const PST_PAWN = [
@@ -94,6 +96,37 @@
   ];
 
   const PST = [null, PST_PAWN, PST_KNIGHT, PST_BISHOP, PST_ROOK, PST_QUEEN, PST_KING_MID];
+  const PASSED_BONUS = [0, 8, 16, 32, 56, 88, 130, 0];
+
+  // --- zobrist hashing -------------------------------------------------------
+
+  function makePrng() {
+    let state = 0x1a2b3c4d | 0;
+    return function () {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return state | 0;
+    };
+  }
+
+  const rand = makePrng();
+  const Z_PIECE = [];
+  for (let p = 0; p < 12; p++) {
+    const row = new Int32Array(128);
+    for (let sq = 0; sq < 128; sq++) row[sq] = rand();
+    Z_PIECE.push(row);
+  }
+  const Z_CASTLING = new Int32Array(16);
+  for (let i = 0; i < 16; i++) Z_CASTLING[i] = rand();
+  const Z_EP = new Int32Array(8);
+  for (let i = 0; i < 8; i++) Z_EP[i] = rand();
+  const Z_TURN = rand();
+
+  // piece index: white 1..6 -> 0..5, black -1..-6 -> 6..11
+  function pieceIndex(piece) {
+    return piece > 0 ? piece - 1 : 5 - piece;
+  }
 
   // --- move encoding: from(7) to(7) promo(3) enPassant(1) ---------------------
 
@@ -110,6 +143,16 @@
   const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
   const PIECE_CHAR = { p: PAWN, n: KNIGHT, b: BISHOP, r: ROOK, q: QUEEN, k: KING };
+
+  function squareName(sq) {
+    return "abcdefgh"[sq & 7] + String((sq >> 4) + 1);
+  }
+
+  function squareFromName(name) {
+    const file = name.charCodeAt(0) - 97;
+    const rank = name.charCodeAt(1) - 49;
+    return rank * 16 + file;
+  }
 
   function parseFen(fen) {
     const board = new Int8Array(128);
@@ -143,25 +186,37 @@
     if (rights.includes("q")) castling |= 8;
     let ep = -1;
     if (parts[3] && parts[3] !== "-") ep = squareFromName(parts[3]);
-    return {
+
+    const turn = parts[1] === "b" ? -1 : 1;
+    const state = {
       b: board,
-      turn: parts[1] === "b" ? -1 : 1,
+      turn,
       castling,
       ep,
       half: Number(parts[4] || 0),
       wk,
       bk,
+      hash: 0,
     };
+    state.hash = hashOf(state);
+    return state;
   }
 
-  function squareName(sq) {
-    return "abcdefgh"[sq & 7] + String((sq >> 4) + 1);
-  }
-
-  function squareFromName(name) {
-    const file = name.charCodeAt(0) - 97;
-    const rank = name.charCodeAt(1) - 49;
-    return rank * 16 + file;
+  function hashOf(st) {
+    let hash = 0;
+    const b = st.b;
+    for (let sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) {
+        sq += 7;
+        continue;
+      }
+      const piece = b[sq];
+      if (piece) hash ^= Z_PIECE[pieceIndex(piece)][sq];
+    }
+    hash ^= Z_CASTLING[st.castling];
+    if (st.ep >= 0) hash ^= Z_EP[st.ep & 7];
+    if (st.turn === -1) hash ^= Z_TURN;
+    return hash;
   }
 
   // --- attack detection ------------------------------------------------------
@@ -339,19 +394,32 @@
     const type = piece < 0 ? -piece : piece;
     const captured = b[to];
 
-    b[to] = piece;
-    b[from] = 0;
-
+    let hash = st.hash;
     let wk = st.wk, bk = st.bk;
     let castling = st.castling;
 
-    if (enPassant) b[to - (us === 1 ? 16 : -16)] = 0;
+    hash ^= Z_PIECE[pieceIndex(piece)][from];
+    hash ^= Z_PIECE[pieceIndex(piece)][to];
+    if (captured) hash ^= Z_PIECE[pieceIndex(captured)][to];
+
+    b[to] = piece;
+    b[from] = 0;
+
+    if (enPassant) {
+      const capSq = to - (us === 1 ? 16 : -16);
+      hash ^= Z_PIECE[pieceIndex(-us * PAWN)][capSq];
+      b[capSq] = 0;
+    }
 
     if (type === KING) {
       if (to - from === 2) {
+        hash ^= Z_PIECE[pieceIndex(us * ROOK)][to + 1];
+        hash ^= Z_PIECE[pieceIndex(us * ROOK)][to - 1];
         b[to - 1] = b[to + 1];
         b[to + 1] = 0;
       } else if (from - to === 2) {
+        hash ^= Z_PIECE[pieceIndex(us * ROOK)][to - 2];
+        hash ^= Z_PIECE[pieceIndex(us * ROOK)][to + 1];
         b[to + 1] = b[to - 2];
         b[to - 2] = 0;
       }
@@ -364,7 +432,11 @@
       }
     }
 
-    if (promo) b[to] = promo * us;
+    if (promo) {
+      hash ^= Z_PIECE[pieceIndex(us * PAWN)][to];
+      hash ^= Z_PIECE[pieceIndex(promo * us)][to];
+      b[to] = promo * us;
+    }
 
     for (let i = 0; i < 2; i++) {
       const sq = i === 0 ? from : to;
@@ -377,6 +449,11 @@
     let ep = -1;
     if (type === PAWN && Math.abs(to - from) === 32) ep = from + (us === 1 ? 16 : -16);
 
+    if (castling !== st.castling) hash ^= Z_CASTLING[st.castling] ^ Z_CASTLING[castling];
+    if (st.ep >= 0) hash ^= Z_EP[st.ep & 7];
+    if (ep >= 0) hash ^= Z_EP[ep & 7];
+    hash ^= Z_TURN;
+
     const resetClock = type === PAWN || captured !== 0 || enPassant;
     return {
       b,
@@ -386,6 +463,22 @@
       half: resetClock ? 0 : st.half + 1,
       wk,
       bk,
+      hash,
+    };
+  }
+
+  function makeNull(st) {    let hash = st.hash;
+    if (st.ep >= 0) hash ^= Z_EP[st.ep & 7];
+    hash ^= Z_TURN;
+    return {
+      b: st.b,
+      turn: -st.turn,
+      castling: st.castling,
+      ep: -1,
+      half: st.half + 1,
+      wk: st.wk,
+      bk: st.bk,
+      hash,
     };
   }
 
@@ -401,10 +494,22 @@
 
   // --- evaluation ------------------------------------------------------------
 
+  const wpCount = new Int32Array(8);
+  const bpCount = new Int32Array(8);
+  const wpTop = new Int32Array(8);
+  const bpBottom = new Int32Array(8);
+
   function evaluate(st) {
     const b = st.b;
     let score = 0;
     let phaseMaterial = 0;
+    let whiteBishops = 0, blackBishops = 0;
+    const wpSquares = [], bpSquares = [];
+
+    wpCount.fill(0);
+    bpCount.fill(0);
+    wpTop.fill(-1);
+    bpBottom.fill(8);
 
     for (let sq = 0; sq < 128; sq++) {
       if (sq & 0x88) {
@@ -413,8 +518,25 @@
       }
       const piece = b[sq];
       if (piece === 0) continue;
-      const type = piece < 0 ? -piece : piece;
+      const white = piece > 0;
+      const type = white ? piece : -piece;
       if (type !== KING && type !== PAWN) phaseMaterial += VALUE[type];
+      if (type === BISHOP) {
+        if (white) whiteBishops++;
+        else blackBishops++;
+      }
+      if (type === PAWN) {
+        const file = sq & 7, rank = sq >> 4;
+        if (white) {
+          wpCount[file]++;
+          if (rank > wpTop[file]) wpTop[file] = rank;
+          wpSquares.push(sq);
+        } else {
+          bpCount[file]++;
+          if (rank < bpBottom[file]) bpBottom[file] = rank;
+          bpSquares.push(sq);
+        }
+      }
     }
 
     const endgame = phaseMaterial < 1300;
@@ -435,53 +557,200 @@
       const value = VALUE[type] + table[index];
       score += white ? value : -value;
     }
+
+    if (whiteBishops >= 2) score += 32;
+    if (blackBishops >= 2) score -= 32;
+
+    for (const sq of wpSquares) {
+      const file = sq & 7, rank = sq >> 4;
+      if (wpCount[file] > 1) score -= 12;
+      const left = file > 0 ? wpCount[file - 1] : 0;
+      const right = file < 7 ? wpCount[file + 1] : 0;
+      if (left === 0 && right === 0) score -= 16;
+      const blocked =
+        (file > 0 && bpBottom[file - 1] < rank) ||
+        (bpBottom[file] < rank) ||
+        (file < 7 && bpBottom[file + 1] < rank);
+      if (!blocked) score += PASSED_BONUS[rank];
+      if (endgame) {
+        const kingDist = Math.abs((st.bk & 7) - file) + Math.abs((st.bk >> 4) - rank);
+        score += Math.max(0, 6 - kingDist) * 4;
+      }
+    }
+
+    for (const sq of bpSquares) {
+      const file = sq & 7, rank = sq >> 4;
+      if (bpCount[file] > 1) score += 12;
+      const left = file > 0 ? bpCount[file - 1] : 0;
+      const right = file < 7 ? bpCount[file + 1] : 0;
+      if (left === 0 && right === 0) score += 16;
+      const blocked =
+        (file > 0 && wpTop[file - 1] > rank) ||
+        (wpTop[file] > rank) ||
+        (file < 7 && wpTop[file + 1] > rank);
+      if (!blocked) score -= PASSED_BONUS[7 - rank];
+      if (endgame) {
+        const kingDist = Math.abs((st.wk & 7) - file) + Math.abs((st.wk >> 4) - rank);
+        score -= Math.max(0, 6 - kingDist) * 4;
+      }
+    }
+
+    if (!endgame) {
+      score += kingShield(b, st.wk, 1) - kingShield(b, st.bk, -1);
+      score += 8 * st.turn;
+    }
+
     return score;
+  }
+
+  function kingShield(b, kingSq, side) {
+    if (kingSq < 0) return 0;
+    const file = kingSq & 7;
+    const rank = kingSq >> 4;
+    let bonus = 0;
+    const dir = side === 1 ? 1 : -1;
+    for (let df = -1; df <= 1; df++) {
+      const f = file + df;
+      if (f < 0 || f > 7) continue;
+      for (let step = 1; step <= 2; step++) {
+        const r = rank + dir * step;
+        if (r < 0 || r > 7) break;
+        const sq = r * 16 + f;
+        if (b[sq] === side * PAWN) {
+          bonus += step === 1 ? 12 : 6;
+          break;
+        }
+      }
+    }
+    return bonus;
   }
 
   function evaluateForSideToMove(st) {
     return evaluate(st) * st.turn;
   }
 
-  // --- search ----------------------------------------------------------------
+  // --- transposition table ---------------------------------------------------
 
-  function scoreMove(st, move) {
-    const b = st.b;
-    const to = moveTo(move);
-    const from = moveFrom(move);
-    const victim = b[to];
-    const attacker = b[from];
-    const promo = movePromo(move);
-    let s = 0;
-    if (victim !== 0) {
-      const v = VALUE[victim < 0 ? -victim : victim];
-      const a = VALUE[attacker < 0 ? -attacker : attacker];
-      s += 1000000 + v * 16 - a;
-    }
-    if (moveIsEnPassant(move)) s += 1000000 + VALUE[PAWN] * 16 - VALUE[PAWN];
-    if (promo) s += 900000 + VALUE[promo];
-    return s;
+  const TT_BITS = 20;
+  const TT_SIZE = 1 << TT_BITS;
+  const TT_MASK = TT_SIZE - 1;
+  const ttKey = new Int32Array(TT_SIZE);
+  const ttMove = new Int32Array(TT_SIZE);
+  const ttScore = new Int32Array(TT_SIZE);
+  const ttDepth = new Int8Array(TT_SIZE);
+  const ttFlag = new Uint8Array(TT_SIZE);
+
+  const EXACT = 1, LOWER = 2, UPPER = 3;
+
+  function ttProbe(st, depth, alpha, beta, ply) {
+    const i = st.hash & TT_MASK;
+    if (ttFlag[i] === 0 || ttKey[i] !== st.hash) return null;
+    let score = ttScore[i];
+    if (score > MATE_BOUND) score -= ply;
+    else if (score < -MATE_BOUND) score += ply;
+    return {
+      move: ttMove[i],
+      score,
+      depth: ttDepth[i],
+      usable:
+        (ttFlag[i] === EXACT) ||
+        (ttFlag[i] === LOWER && score >= beta) ||
+        (ttFlag[i] === UPPER && score <= alpha),
+    };
   }
 
-  function orderMoves(st, moves) {
-    const scored = moves.map((m) => [scoreMove(st, m), m]);
-    scored.sort((a, b) => b[0] - a[0]);
-    return scored.map((x) => x[1]);
+  function ttStore(st, depth, score, flag, move, ply) {
+    const i = st.hash & TT_MASK;
+    if (ttFlag[i] !== 0 && ttKey[i] === st.hash && depth < ttDepth[i]) return;
+    if (score > MATE_BOUND) score += ply;
+    else if (score < -MATE_BOUND) score -= ply;
+    ttKey[i] = st.hash;
+    ttMove[i] = move;
+    ttScore[i] = score;
+    ttDepth[i] = depth > 127 ? 127 : depth;
+    ttFlag[i] = flag;
+  }
+
+  function clearTT() {
+    ttFlag.fill(0);
+    ttKey.fill(0);
+  }
+
+  // --- search ----------------------------------------------------------------
+
+  const killers = new Int32Array(MAX_PLY * 2);
+  const history = new Int32Array(128 * 128);
+
+  let nodeCount = 0;
+  let deadline = 0;
+  let aborted = false;
+
+  function orderMoves(st, moves, ttMove, ply) {
+    const b = st.b;
+    const scored = new Array(moves.length);
+    for (let i = 0; i < moves.length; i++) {
+      const move = moves[i];
+      let s;
+      if (move === ttMove) {
+        s = 1e9;
+      } else {
+        const to = moveTo(move);
+        const from = moveFrom(move);
+        const victim = b[to];
+        const promo = movePromo(move);
+        if (victim !== 0) {
+          const v = VALUE[victim < 0 ? -victim : victim];
+          const a = VALUE[b[from] < 0 ? -b[from] : b[from]];
+          s = 1e6 + v * 16 - a;
+        } else if (moveIsEnPassant(move)) {
+          s = 1e6 + VALUE[PAWN] * 16 - VALUE[PAWN];
+        } else if (promo) {
+          s = 8e5 + VALUE[promo];
+        } else if (ply < MAX_PLY && move === killers[ply * 2]) {
+          s = 7e5;
+        } else if (ply < MAX_PLY && move === killers[ply * 2 + 1]) {
+          s = 6.9e5;
+        } else {
+          s = history[from * 128 + to];
+        }
+      }
+      scored[i] = [s, move];
+    }
+    scored.sort((x, y) => y[0] - x[0]);
+    const out = new Array(moves.length);
+    for (let i = 0; i < scored.length; i++) out[i] = scored[i][1];
+    return out;
+  }
+
+  function hasNonPawnMaterial(st) {
+    const b = st.b, us = st.turn;
+    for (let sq = 0; sq < 128; sq++) {
+      if (sq & 0x88) {
+        sq += 7;
+        continue;
+      }
+      const p = b[sq] * us;
+      if (p === KNIGHT || p === BISHOP || p === ROOK || p === QUEEN) return true;
+    }
+    return false;
   }
 
   function quiesce(st, alpha, beta, ply) {
+    nodeCount++;
     if (st.half >= 100) return 0;
     const standPat = evaluateForSideToMove(st);
 
-    if (ply > 24) return standPat;
+    if (ply > 30) return standPat;
     if (inCheck(st)) {
-      if (ply > 40) return standPat;
-      return negamax(st, 1, alpha, beta, ply);
+      if (ply > 48) return standPat;
+      return negamax(st, 1, alpha, beta, ply, false);
     }
     if (standPat >= beta) return standPat;
     if (standPat > alpha) alpha = standPat;
 
     const us = st.turn;
-    for (const move of orderMoves(st, genMoves(st, true))) {
+    const moves = genMoves(st, true);
+    for (const move of orderMoves(st, moves, 0, MAX_PLY - 1)) {
       const next = makeMove(st, move);
       if (isAttacked(next.b, us === 1 ? next.wk : next.bk, -us)) continue;
       const score = -quiesce(next, -beta, -alpha, ply + 1);
@@ -491,25 +760,86 @@
     return alpha;
   }
 
-  function negamax(st, depth, alpha, beta, ply) {
+  function negamax(st, depth, alpha, beta, ply, pv) {
+    if ((++nodeCount & 1023) === 0 && Date.now() > deadline) {
+      aborted = true;
+      return 0;
+    }
+    if (aborted) return 0;
     if (st.half >= 100) return 0;
+
+    const inChk = inCheck(st);
     if (depth <= 0) return quiesce(st, alpha, beta, ply);
 
+    const probe = ttProbe(st, depth, alpha, beta, ply);
+    if (probe && probe.usable && probe.depth >= depth) return probe.score;
+    const ttMove = probe ? probe.move : 0;
+
+    if (!pv && !inChk && depth >= 3 && hasNonPawnMaterial(st)) {
+      const reduction = depth > 6 ? 3 : 2;
+      const score = -negamax(makeNull(st), depth - 1 - reduction, -beta, -beta + 1, ply + 1, false);
+      if (aborted) return 0;
+      if (score >= beta) return beta;
+    }
+
     const us = st.turn;
+    const moves = orderMoves(st, genMoves(st, false), ttMove, ply);
     let legal = 0;
     let best = -INF;
+    let bestMove = 0;
+    const alphaOrig = alpha;
 
-    for (const move of orderMoves(st, genMoves(st, false))) {
+    for (const move of moves) {
       const next = makeMove(st, move);
       if (isAttacked(next.b, us === 1 ? next.wk : next.bk, -us)) continue;
       legal++;
-      const score = -negamax(next, depth - 1, -beta, -alpha, ply + 1);
-      if (score > best) best = score;
+
+      const isQuiet = st.b[moveTo(move)] === 0 && movePromo(move) === 0 && !moveIsEnPassant(move);
+      let score;
+
+      if (legal === 1) {
+        score = -negamax(next, depth - 1, -beta, -alpha, ply + 1, pv);
+      } else {
+        let reduction = 0;
+        if (isQuiet && depth >= 3 && legal > 3 && !inChk) {
+          reduction = legal > 9 ? 2 : 1;
+          if (pv) reduction = Math.max(0, reduction - 1);
+        }
+        score = -negamax(next, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, false);
+        if (score > alpha && reduction > 0) {
+          score = -negamax(next, depth - 1, -alpha - 1, -alpha, ply + 1, false);
+        }
+        if (score > alpha && score < beta) {
+          score = -negamax(next, depth - 1, -beta, -alpha, ply + 1, pv);
+        }
+      }
+      if (aborted) return 0;
+
+      if (score > best) {
+        best = score;
+        bestMove = move;
+      }
       if (best > alpha) alpha = best;
-      if (alpha >= beta) break;
+      if (alpha >= beta) {
+        if (isQuiet) {
+          if (ply < MAX_PLY) {
+            if (killers[ply * 2] !== move) {
+              killers[ply * 2 + 1] = killers[ply * 2];
+              killers[ply * 2] = move;
+            }
+          }
+          const h = moveFrom(move) * 128 + moveTo(move);
+          history[h] += depth * depth;
+          if (history[h] > 1 << 20) for (let i = 0; i < history.length; i++) history[i] >>= 1;
+        }
+        break;
+      }
     }
 
-    if (legal === 0) return inCheck(st) ? -MATE + ply : 0;
+    if (legal === 0) return inChk ? -MATE + ply : 0;
+
+    const flag = best <= alphaOrig ? UPPER : best >= beta ? LOWER : EXACT;
+    ttStore(st, depth, best, flag, bestMove, ply);
     return best;
   }
 
@@ -529,9 +859,13 @@
    * depth's result.
    */
   async function searchBestMove(st, options) {
-    const maxDepth = (options && options.maxDepth) || 5;
+    const maxDepth = (options && options.maxDepth) || 6;
     const budgetMs = (options && options.budgetMs) || 1500;
-    const start = Date.now();
+
+    nodeCount = 0;
+    aborted = false;
+    deadline = Date.now() + budgetMs;
+    killers.fill(0);
 
     let roots = shuffle(legalMoves(st));
     if (roots.length === 0) return { move: 0, score: 0, depth: 0, nodes: 0 };
@@ -539,21 +873,19 @@
     let bestMove = roots[0];
     let bestScore = 0;
     let reachedDepth = 0;
-    let nodes = 0;
     let sinceYield = Date.now();
 
     for (let depth = 1; depth <= maxDepth; depth++) {
-      const ordered = orderMoves(st, roots);
+      const probe = ttProbe(st, depth, -INF, INF, 0);
+      const ordered = orderMoves(st, roots, probe ? probe.move : 0, 0);
       let alpha = -INF;
       const beta = INF;
-      let localBest = ordered[0];
+      let localBest = 0;
       let localScore = -INF;
-      let completed = true;
 
       for (const move of ordered) {
-        const next = makeMove(st, move);
-        nodes++;
-        const score = -negamax(next, depth - 1, -beta, -alpha, 1);
+        const score = -negamax(makeMove(st, move), depth - 1, -beta, -alpha, 1, true);
+        if (aborted) break;
         if (score > localScore) {
           localScore = score;
           localBest = move;
@@ -563,34 +895,36 @@
         if (Date.now() - sinceYield > 12) {
           await new Promise((resolve) => setTimeout(resolve, 0));
           sinceYield = Date.now();
-          if (Date.now() - start > budgetMs && depth > 1) {
-            completed = false;
-            break;
-          }
+          if (Date.now() > deadline && depth > 1) aborted = true;
         }
       }
 
-      if (completed) {
+      if (!aborted && localBest) {
         bestMove = localBest;
         bestScore = localScore;
         reachedDepth = depth;
         roots = [bestMove].concat(ordered.filter((m) => m !== bestMove));
-        if (Math.abs(bestScore) > MATE - 1000) break;
+        if (Math.abs(bestScore) > MATE_BOUND) break;
       }
-      if (Date.now() - start > budgetMs) break;
+      if (aborted || Date.now() > deadline) break;
     }
 
-    return { move: bestMove, score: bestScore, depth: reachedDepth, nodes };
+    aborted = false;
+    return { move: bestMove, score: bestScore, depth: reachedDepth, nodes: nodeCount };
   }
 
   function searchBestMoveSync(st, depth) {
-    const roots = orderMoves(st, legalMoves(st));
+    nodeCount = 0;
+    aborted = false;
+    deadline = Date.now() + 60000;
+    killers.fill(0);
+    const roots = orderMoves(st, legalMoves(st), 0, 0);
     if (roots.length === 0) return { move: 0, score: 0, depth: 0 };
     let alpha = -INF;
     let bestMove = roots[0];
     let bestScore = -INF;
     for (const move of roots) {
-      const score = -negamax(makeMove(st, move), depth - 1, -INF, -alpha, 1);
+      const score = -negamax(makeMove(st, move), depth - 1, -INF, -alpha, 1, true);
       if (score > bestScore) {
         bestScore = score;
         bestMove = move;
@@ -662,6 +996,7 @@
     legalMoves,
     genMoves,
     makeMove,
+    makeNull,
     inCheck,
     isAttacked,
     evaluate,
@@ -670,6 +1005,8 @@
     searchBestMoveSync,
     toSan,
     perft,
+    clearTT,
+    hashOf,
     moveFrom,
     moveTo,
     movePromo,
