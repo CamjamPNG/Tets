@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chess</title>
+    <meta name="description" content="Play chess against a small alpha-beta engine." />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2312141a'/%3E%3Ctext x='16' y='23' font-size='20' text-anchor='middle' fill='%23d7a95b'%3E%E2%99%9E%3C/text%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main class="app">
+      <section class="board-area">
+        <div class="board" id="board" role="grid" aria-label="Chess board"></div>
+        <div class="promo" id="promo" hidden>
+          <div class="promo-card">
+            <p>Promote to</p>
+            <div class="promo-row" id="promoRow"></div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="panel">
+        <div>
+          <h1 class="title">Chess</h1>
+          <p class="status" id="status">White to move</p>
+          <p class="detail" id="detail">You are white</p>
+        </div>
+
+        <div class="evalbar"><div class="fill" id="evalFill"></div></div>
+
+        <div class="controls">
+          <label>
+            Level
+            <select id="level">
+              <option value="easy">Easy</option>
+              <option value="medium" selected>Medium</option>
+              <option value="hard">Hard</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="buttons">
+          <button class="act" id="new" type="button">New game</button>
+          <button class="act" id="undo" type="button">Undo</button>
+          <button class="act" id="flip" type="button">Flip</button>
+        </div>
+
+        <ol class="moves" id="moves" aria-label="Move list"></ol>
+      </aside>
+    </main>
+
+    <script src="engine.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
